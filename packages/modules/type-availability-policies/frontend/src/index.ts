@@ -9,6 +9,7 @@ export {
 	type ContactAudience,
 	type RestrictedTypeKind,
 } from './type-availability-policies.constants';
+export type { RestrictedTypeSurface } from './type-availability-policies.telemetry';
 export { useTypeAvailability } from './composables/useTypeAvailability';
 export { usePolicyAdminAccess } from './composables/usePolicyAdminAccess';
 export {
@@ -48,6 +49,7 @@ export {
 	getPolicyViolations,
 	type PolicyViolationListItem,
 } from './policy-violations/policyViolations';
+export { getGeneratedToolVariantBase } from './related-types/relatedTypes';
 export { parseExecutionBlockCauses } from './wont-execute/wontExecute';
 export { default as WontExecuteFilter } from './wont-execute/WontExecuteFilter.vue';
 export { default as CauseCheckboxFilter } from './components/CauseCheckboxFilter.vue';

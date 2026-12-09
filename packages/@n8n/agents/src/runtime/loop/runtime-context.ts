@@ -13,6 +13,7 @@ import type {
 	NativeToolDeferralConfig,
 } from '../../types';
 import type { AgentPersistenceOptions, ExecutionOptions } from '../../types/sdk/agent';
+import type { ReasoningReplayScope } from '../../types/sdk/provider';
 import { lockAdditionalProperties } from '../../utils/json-schema';
 import { getCatalogModelId, getModelIdString } from '../../utils/model';
 import { isZodSchema } from '../../utils/zod';
@@ -46,8 +47,10 @@ import {
 	buildCallPromptCacheOptions,
 	buildInstructionPromptCacheOptions,
 	mergeProviderOptions,
+	moveCallCacheControlToLastMessage,
 } from '../model/prompt-cache';
 import {
+	fitThinkingBudgetIntoOutputLimit,
 	getProviderQuirks,
 	PROVIDER_QUIRKS,
 	resolveDefaultMaxOutputTokens,
@@ -90,6 +93,7 @@ export interface StaticLoopContext {
 	providerOptions?: Record<string, JSONObject>;
 	outputSpec?: ReturnType<typeof Output.object>;
 	maxOutputTokens?: number;
+	outputLimit?: number;
 }
 
 /**
@@ -132,14 +136,27 @@ export class RuntimeContextBuilder {
 		);
 
 		const outputSpec = this.buildOutputSpec(outputSchema, ai);
+		// Only a limit set on the agent holds the thinking budget. A limit of the run
+		// or of the model quirks goes to the SDK unchanged.
+		const outputLimit =
+			execOptions?.maxOutputTokens === undefined ? this.config.maxOutputTokens : undefined;
+		const fitted =
+			outputLimit !== undefined
+				? fitThinkingBudgetIntoOutputLimit(outputLimit, providerOptions)
+				: {
+						maxOutputTokens:
+							execOptions?.maxOutputTokens ?? resolveDefaultMaxOutputTokens(this.modelId),
+						providerOptions,
+					};
 
 		return {
 			model,
 			aiProviderTools,
 			reasoning: this.resolveReasoning(),
-			providerOptions: providerOptions as Record<string, JSONObject> | undefined,
+			providerOptions: fitted.providerOptions as Record<string, JSONObject> | undefined,
 			outputSpec,
-			maxOutputTokens: execOptions?.maxOutputTokens ?? resolveDefaultMaxOutputTokens(this.modelId),
+			maxOutputTokens: fitted.maxOutputTokens,
+			...(outputLimit !== undefined ? { outputLimit } : {}),
 		};
 	}
 
@@ -278,6 +295,7 @@ export class RuntimeContextBuilder {
 			combinedVolatileInstructions || undefined,
 			supportsSplitSystemMessages(this.config.model),
 			splitModelId(this.modelId).provider,
+			this.replayReasoningScope(),
 		);
 		const preparedMessages =
 			this.nativeToolDeferral?.prepareMessages?.(messages, tools.aiTools, tools.searchToolName) ??
@@ -291,14 +309,21 @@ export class RuntimeContextBuilder {
 			modelId: this.modelId,
 			staticToolCacheName: tools.staticToolCacheName,
 		});
-		const openRouterCache = applyOpenRouterPromptCache({
+		const moved = moveCallCacheControlToLastMessage({
 			system,
 			messages: cached.messages,
+			aiTools: cached.aiTools,
 			providerOptions,
+			modelId: this.modelId,
+		});
+		const openRouterCache = applyOpenRouterPromptCache({
+			system,
+			messages: moved.messages,
+			providerOptions: moved.providerOptions,
 			promptCaching: this.config.promptCaching,
 			modelId: this.modelId,
 		});
-		return { ...cached, ...openRouterCache };
+		return { ...cached, messages: moved.messages, ...openRouterCache };
 	}
 
 	/** Native search and the tool catalog both keep the tool prefix fixed, so it can carry a cache point. */
@@ -488,6 +513,12 @@ export class RuntimeContextBuilder {
 			fragments.unshift(UNTRUSTED_OUTPUT_DOCTRINE);
 		}
 		return fragments;
+	}
+
+	/** The reasoning replay scope asked for in the thinking config, if any. */
+	private replayReasoningScope(): ReasoningReplayScope | undefined {
+		const thinking = this.config.thinking;
+		return thinking && 'replayReasoning' in thinking ? thinking.replayReasoning : undefined;
 	}
 
 	/** Build the providerOptions object for provider-specific thinking config. */

@@ -9,9 +9,17 @@ import {
 	PUBLIC_API_IGNORED_NODE_FIELDS,
 	ListDependenciesQueryDto,
 	ListWorkflowHistoryQueryDto,
+	DEFAULT_WORKFLOW_LIST_SORT_FIELD,
+	DEFAULT_WORKFLOW_LIST_SORT_ORDER,
+	isWorkflowListSortField,
+	isWorkflowListSortOrder,
 	ListWorkflowsQueryDto,
+	type WorkflowListSortField,
+	type WorkflowListSortOrder,
 	PublishWorkflowPublicDto,
 	RetrievedWorkflowPublicDto,
+	RunWorkflowPublicDto,
+	StartedWorkflowRunPublicDto,
 	TagIdsPublicDto,
 	TransferWorkflowPublicDto,
 	UpdatedWorkflowPublicDto,
@@ -29,7 +37,6 @@ import {
 	workflowVersionIdParamSchema,
 } from '@n8n/api-types';
 import { EventService } from '@n8n/backend-services';
-import { GlobalConfig } from '@n8n/config';
 import type {
 	AuthenticatedRequest,
 	Folder,
@@ -61,7 +68,7 @@ import type { Response } from 'express';
 import { PROJECT_ROOT } from 'n8n-workflow';
 
 import { FolderNotFoundError } from '@/errors/folder-not-found.error';
-import { ResponseError, BadRequestError, NotFoundError } from '@n8n/errors';
+import { ResponseError, BadRequestError, NotFoundError, UnexpectedError } from '@n8n/errors';
 import { SharedWorkflowNotFoundError } from '@/errors/shared-workflow-not-found.error';
 import { WorkflowHistoryVersionNotFoundError } from '@/errors/workflow-history-version-not-found.error';
 import { RedactionEnforcementService } from '@/modules/redaction/redaction-enforcement.service';
@@ -77,11 +84,16 @@ import {
 import { TagService } from '@/services/tag.service';
 import { WorkflowCreationService } from '@/workflows/workflow-creation.service';
 import { createWorkflowEntityFromPayload } from '@/workflows/workflow-entity-mapper';
+import {
+	TRIGGER_EVENT_REQUIRED_MESSAGE,
+	WorkflowExecutionService,
+} from '@/workflows/workflow-execution.service';
 import { WorkflowFinderService } from '@/workflows/workflow-finder.service';
 import { WorkflowHistoryService } from '@/workflows/workflow-history/workflow-history.service';
 import { WorkflowService } from '@/workflows/workflow.service';
 import { EnterpriseWorkflowService } from '@/workflows/workflow.service.ee';
 import type { PublicApiRequest } from '@/public-api/public-api-client';
+import type { WorkflowRequest } from '@/workflows/workflow.request';
 
 const ACTIVATE_DEACTIVATE_DEPRECATED_SINCE = new Date('2026-07-23T00:00:00Z');
 const OLD_VERSION_PATH_DEPRECATED_SINCE = new Date('2026-08-26T00:00:00Z');
@@ -89,9 +101,9 @@ const OLD_VERSION_PATH_DEPRECATED_SINCE = new Date('2026-08-26T00:00:00Z');
 const UPDATE_CONFLICT_DESCRIPTION =
 	'Conflict, e.g. re-publication blocked by an open workflow review (then `reason` and ' +
 	'`workflowReviewRequestId` are present), re-publication of a version without an approved ' +
-	'review when the instance requires one (then `reason` is `review_required` and `versionId` ' +
-	'names the draft), or a webhook path conflict. A blocked re-publication still saves the ' +
-	'update as a draft. To save without publishing, set `publishIfActive=false`.';
+	'review when the instance or the project requires one (then `reason` is `review_required` ' +
+	'and `versionId` names the draft), or a webhook path conflict. A blocked re-publication ' +
+	'still saves the update as a draft. To save without publishing, set `publishIfActive=false`.';
 
 const UPDATE_PUBLISH_FORBIDDEN_DESCRIPTION =
 	'The update would re-publish the workflow, but the API key lacks `workflow:activate` or the ' +
@@ -101,8 +113,8 @@ const UPDATE_PUBLISH_FORBIDDEN_DESCRIPTION =
 const PUBLISH_CONFLICT_DESCRIPTION =
 	'Conflict, e.g. publication blocked by an open workflow review (then `reason` and ' +
 	'`workflowReviewRequestId` are present), publication of a version without an approved ' +
-	'review when the instance requires one (then `reason` is `review_required` and `versionId` ' +
-	'is present), or a webhook path conflict.';
+	'review when the instance or the project requires one (then `reason` is `review_required` ' +
+	'and `versionId` is present), or a webhook path conflict.';
 
 function toPublicJson(value: unknown): Record<string, unknown> | null {
 	return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -112,6 +124,34 @@ function toPublicJson(value: unknown): Record<string, unknown> | null {
 
 function parseTagNames(tags: string): string[] {
 	return tags.split(',').map((tag) => tag.trim());
+}
+
+function readWorkflowListCursorSort(decoded: object): {
+	sortBy: WorkflowListSortField;
+	sortOrder: WorkflowListSortOrder;
+} {
+	const hasSortBy = Object.hasOwn(decoded, 'sortBy');
+	const hasSortOrder = Object.hasOwn(decoded, 'sortOrder');
+	// A cursor from before sorting stored no field. Those pages used id ascending.
+	if (!hasSortBy && !hasSortOrder) {
+		return {
+			sortBy: DEFAULT_WORKFLOW_LIST_SORT_FIELD,
+			sortOrder: DEFAULT_WORKFLOW_LIST_SORT_ORDER,
+		};
+	}
+
+	const sortBy = Reflect.get(decoded, 'sortBy');
+	const sortOrder = Reflect.get(decoded, 'sortOrder');
+	if (
+		typeof sortBy !== 'string' ||
+		typeof sortOrder !== 'string' ||
+		!isWorkflowListSortField(sortBy) ||
+		!isWorkflowListSortOrder(sortOrder)
+	) {
+		throw new BadRequestError('An invalid cursor was provided');
+	}
+
+	return { sortBy, sortOrder };
 }
 
 function toPublicTag(tag: TagEntity) {
@@ -226,21 +266,11 @@ export class WorkflowsPublicController {
 		private readonly workflowService: WorkflowService,
 		private readonly enterpriseWorkflowService: EnterpriseWorkflowService,
 		private readonly eventService: EventService,
-		private readonly globalConfig: GlobalConfig,
 		private readonly tagService: TagService,
 		private readonly redactionEnforcementService: RedactionEnforcementService,
 		private readonly workflowDependencyQueryService: WorkflowDependencyQueryService,
+		private readonly workflowExecutionService: WorkflowExecutionService,
 	) {}
-
-	private get workflowTagsEnabled(): boolean {
-		return !this.globalConfig.tags.disabled;
-	}
-
-	private assertWorkflowTagsEnabled() {
-		if (!this.workflowTagsEnabled) {
-			throw new BadRequestError('Workflow Tags Disabled');
-		}
-	}
 
 	@Get('/')
 	@ApiKeyScope('workflow:list')
@@ -254,18 +284,39 @@ export class WorkflowsPublicController {
 		@Query query: ListWorkflowsQueryDto,
 	): Promise<WorkflowListPublicDto> {
 		let { offset, limit } = query;
+		let sortBy = query.sortBy;
+		let sortOrder = query.sortOrder;
 
 		if (query.cursor) {
 			try {
 				const decoded = decodeCursor(query.cursor);
+				if (typeof decoded !== 'object' || decoded === null) {
+					throw new BadRequestError('An invalid cursor was provided');
+				}
 				if ('offset' in decoded) {
 					offset = decoded.offset;
 				}
 				limit = decoded.limit ?? limit;
-			} catch {
+
+				const cursorSort = readWorkflowListCursorSort(decoded);
+				if (
+					(sortBy !== undefined && sortBy !== cursorSort.sortBy) ||
+					(sortOrder !== undefined && sortOrder !== cursorSort.sortOrder)
+				) {
+					throw new BadRequestError('sortBy and sortOrder must match the cursor');
+				}
+				sortBy = cursorSort.sortBy;
+				sortOrder = cursorSort.sortOrder;
+			} catch (error) {
+				if (error instanceof BadRequestError) {
+					throw error;
+				}
 				throw new BadRequestError('An invalid cursor was provided');
 			}
 		}
+
+		const effectiveSortBy = sortBy ?? DEFAULT_WORKFLOW_LIST_SORT_FIELD;
+		const effectiveSortOrder = sortOrder ?? DEFAULT_WORKFLOW_LIST_SORT_ORDER;
 
 		const { workflows, count } = await this.workflowFinderService.findWorkflowsForUser(
 			req.user,
@@ -274,13 +325,15 @@ export class WorkflowsPublicController {
 				filters: {
 					name: query.name,
 					active: query.active,
+					isArchived: query.isArchived,
 					tagNames: query.tags ? parseTagNames(query.tags) : undefined,
 					projectId: query.projectId,
 				},
 				offset,
 				limit,
+				sortBy: `${effectiveSortBy}:${effectiveSortOrder}`,
 				includePinnedData: !query.excludePinnedData,
-				includeTags: this.workflowTagsEnabled,
+				includeTags: true,
 				includeActiveVersion: true,
 				includeParentFolder: query.includeParentFolder,
 			},
@@ -319,7 +372,12 @@ export class WorkflowsPublicController {
 					? toPublicActiveVersionWithoutHistory(workflow.activeVersion)
 					: null,
 			})),
-			nextCursor: encodeNextCursor({ offset, limit, numberOfTotalRecords: count }),
+			nextCursor: encodeNextCursor({
+				offset,
+				limit,
+				numberOfTotalRecords: count,
+				cursorState: { sortBy: effectiveSortBy, sortOrder: effectiveSortOrder },
+			}),
 		};
 	}
 
@@ -381,7 +439,7 @@ export class WorkflowsPublicController {
 			req.user,
 			['workflow:read'],
 			{
-				includeTags: this.workflowTagsEnabled,
+				includeTags: true,
 				includeActiveVersion: true,
 				includeParentFolder: true,
 			},
@@ -857,8 +915,6 @@ export class WorkflowsPublicController {
 		_res: Response,
 		@Param('workflowId', workflowIdParamSchema) workflowId: string,
 	): Promise<WorkflowTagsPublicDto> {
-		this.assertWorkflowTagsEnabled();
-
 		const workflow = await this.workflowFinderService.findWorkflowForUser(workflowId, req.user, [
 			'workflow:read',
 		]);
@@ -886,8 +942,6 @@ export class WorkflowsPublicController {
 		@Param('workflowId', workflowIdParamSchema) workflowId: string,
 		@Body body: TagIdsPublicDto,
 	): Promise<WorkflowTagsPublicDto> {
-		this.assertWorkflowTagsEnabled();
-
 		const tagIds = body.map((tag) => tag.id);
 		const tags = await this.workflowService.updateWorkflowTags(req.user, workflowId, tagIds);
 
@@ -928,6 +982,74 @@ export class WorkflowsPublicController {
 		);
 
 		return toDependencyListPublicDto(result[workflowId], pagination);
+	}
+
+	@Post('/:workflowId/run')
+	@ApiKeyScope('workflow:execute')
+	@ProjectScope('workflow:execute')
+	@ApiSummary('Run a workflow with existing run data')
+	@ApiDescription(
+		'Start a manual execution of the latest saved version of a workflow. n8n reuses the given ' +
+			'run data and runs the nodes up to the destination node. The call returns when the ' +
+			'execution starts. It does not wait for the execution to finish. The user must also ' +
+			'have the `workflow:execute` project scope.',
+	)
+	@ApiTags(['Workflow'])
+	@ApiResponse(200, StartedWorkflowRunPublicDto)
+	@ApiErrorResponse(400, {
+		description:
+			'The request body is invalid, or `destinationNode.nodeName` is not a node in the workflow.',
+	})
+	@ApiErrorResponse(403, {
+		description:
+			'The API key or the user does not have the required permission, or the instance is in read-only mode.',
+	})
+	@ApiErrorResponse(404)
+	@ApiErrorResponse(409, { description: TRIGGER_EVENT_REQUIRED_MESSAGE })
+	async runWorkflow(
+		req: PublicApiRequest,
+		_res: Response,
+		@Param('workflowId', workflowIdParamSchema) workflowId: string,
+		@Body body: RunWorkflowPublicDto,
+	): Promise<StartedWorkflowRunPublicDto> {
+		const workflow = await this.workflowFinderService.findWorkflowForUser(workflowId, req.user, [
+			'workflow:execute',
+		]);
+
+		if (!workflow) {
+			throw new NotFoundError('Not Found');
+		}
+
+		const destinationNodeExists = workflow.nodes.some(
+			(node) => node.name === body.destinationNode.nodeName,
+		);
+		if (!destinationNodeExists) {
+			throw new BadRequestError(
+				`The workflow has no node named "${body.destinationNode.nodeName}"`,
+			);
+		}
+
+		const runPayload: WorkflowRequest.ManualRunPayload = {
+			runData: body.runData,
+			destinationNode: body.destinationNode,
+			dirtyNodeNames: body.dirtyNodeNames,
+		};
+		const result = await this.workflowExecutionService.executeManually({
+			workflowData: workflow,
+			payload: runPayload,
+			user: req.user,
+			waitForWebhook: false,
+			telemetryMetadata: { origin: { caller: 'public_api' } },
+		});
+
+		// `waitForWebhook: false` makes the service throw instead of waiting, so this cannot happen.
+		if (!('executionId' in result)) {
+			throw new UnexpectedError('Manual run waited for a webhook although waiting was turned off');
+		}
+
+		await this.workflowService.emitWorkflowExecuted(req.user, workflow, result.executionId);
+
+		return { executionId: result.executionId };
 	}
 
 	/**
